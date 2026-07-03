@@ -1,0 +1,273 @@
+
+// កូដផ្នែក Server-side (Code.gs) - កំណែទម្រង់គាំទ្រលីងច្រើន និងប្រព័ន្ធសំឡេងក្រៅ Iframe
+// ⚠️ សូមប្រាកដថាប្រើប្រាស់ API Key ដែលចាប់ផ្តើមដោយ "AIzaSy..." ពី Google AI Studio
+const GEMINI_API_KEY = 'AQ.Ab8RN6J9LH_GCSysx0oqgCCaD2wrYW5U1ur0bN8UKKhOMGNRFA';
+
+// ម៉ូដែល AI ដែលមានល្បឿនលឿន ស្ថិរភាពខ្ពស់ និងសន្សំសំចៃបំផុត
+const GEMINI_MODEL = 'gemini-3.1-flash-lite'; 
+
+const MASTER_SHEET_ID = '1252mYN4-hlikCK-rRF12GPTUpWUEgq-xP5kjTXhzICc'; 
+const TARGET_TAB_NAME = '2025 - 2026'; 
+
+// ផ្ទាំងថ្មីសម្រាប់អ្នកដាក់តែលីងណាដែលសំខាន់ៗប៉ុណ្ណោះ (Column A)
+const CONFIG_TAB_NAME = 'Sync_Links'; 
+
+function doGet(e) {
+  if (e && e.parameter && e.parameter.q) {
+    try {
+      let reply = askGemini(e.parameter.q);
+      return ContentService.createTextOutput(JSON.stringify({ response: reply }))
+                           .setMimeType(ContentService.MimeType.JSON);
+    } catch (err) {
+      return ContentService.createTextOutput(JSON.stringify({ error: err.toString() }))
+                           .setMimeType(ContentService.MimeType.JSON);
+    }
+  }
+  
+  return HtmlService.createHtmlOutputFromFile('Index')
+      .setTitle('ប្រព័ន្ធជំនួយការសាលារៀន AI')
+      .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+// ================= ផ្នែកទី ១៖ ប្រព័ន្ធទាញទិន្នន័យស្វ័យប្រវត្តិនៅពេលយប់ =================
+function LAUNCH_AUTOMATION_SYSTEM() {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) { ScriptApp.deleteTrigger(triggers[i]); }
+  
+  ScriptApp.newTrigger('startAutomatedSync').timeBased().everyDays(1).atHour(1).create();
+  Logger.log("🎉 ជោគជ័យ! ប្រព័ន្ធស្វ័យប្រវត្តិត្រូវបានដំឡើងរួចរាល់។");
+}
+
+function startAutomatedSync() {
+  const scriptProperties = PropertiesService.getScriptProperties();
+  scriptProperties.deleteProperty('PENDING_LINKS');
+  scriptProperties.deleteProperty('VISITED_IDS');
+  scriptProperties.deleteProperty('IS_RESUMING');
+  executeSync();
+}
+
+function resumeAutomatedSync() {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'resumeAutomatedSync') { ScriptApp.deleteTrigger(triggers[i]); }
+  }
+  executeSync();
+}
+
+function executeSync() {
+  const startTime = Date.now();
+  const MAX_TIME = 4 * 60 * 1000; 
+  const scriptProperties = PropertiesService.getScriptProperties();
+
+  let pendingLinksStr = scriptProperties.getProperty('PENDING_LINKS');
+  let pendingLinks = pendingLinksStr ? JSON.parse(pendingLinksStr) : [];
+  let visitedIdsStr = scriptProperties.getProperty('VISITED_IDS');
+  let visitedIds = visitedIdsStr ? JSON.parse(visitedIdsStr) : {};
+  
+  const ss = SpreadsheetApp.openById(MASTER_SHEET_ID);
+  let cacheSheet = ss.getSheetByName("AI_Cache");
+  if (!cacheSheet) { cacheSheet = ss.insertSheet("AI_Cache"); }
+
+  if (pendingLinks.length === 0 && !scriptProperties.getProperty('IS_RESUMING')) {
+    cacheSheet.clearContents();
+    cacheSheet.appendRow(["ទិន្នន័យសាលារៀនសរុប (អាប់ដេតស្វ័យប្រវត្តិចុងក្រោយ): " + new Date().toLocaleString('km-KH')]);
+    try {
+      // ស្វែងរកផ្ទាំងកំណត់បញ្ជីលីង (Sync_Links)
+      let configSheet = ss.getSheetByName(CONFIG_TAB_NAME);
+      if (!configSheet) {
+        // បើមិនទាន់មាន វានឹងបង្កើតឱ្យស្វ័យប្រវត្តិ
+        configSheet = ss.insertSheet(CONFIG_TAB_NAME);
+        configSheet.appendRow(["សូមដាក់លីង Spreadsheet របស់សាលាដែលសំខាន់ៗនៅខាងក្រោមនេះ (ចាប់ពីជួរដេកទី២ ចុះក្រោម)៖"]);
+        Logger.log("⚠️ បានបង្កើតផ្ទាំង '" + CONFIG_TAB_NAME + "' ជោគជ័យ។ សូមដាក់លីងដែលចង់ឱ្យអានក្នុងផ្ទាំងនេះ រួចសាកល្បងម្តងទៀត។");
+        return;
+      }
+      
+      const lastRow = configSheet.getLastRow();
+      if (lastRow > 1) {
+        // ទាញយករាល់លីងទាំងអស់នៅក្នុង Column A ចាប់ពីជួរដេកទី ២ ចុះក្រោម
+        const urls = configSheet.getRange(2, 1, lastRow - 1, 1).getValues();
+        for (let i = 0; i < urls.length; i++) {
+          let cellLink = urls[i][0] ? urls[i][0].toString().trim() : "";
+          if (cellLink && cellLink.indexOf("docs.google.com/spreadsheets/d/") !== -1) {
+            let parts = cellLink.split("/d/");
+            if (parts.length > 1) {
+              let nestedId = parts[1].split("/")[0];
+              if (!visitedIds[nestedId]) {
+                pendingLinks.push(nestedId);
+              }
+            }
+          }
+        }
+      }
+      
+      pendingLinks = [...new Set(pendingLinks)];
+      if (pendingLinks.length === 0) {
+        Logger.log("⚠️ គ្មានលីងនៅក្នុងផ្ទាំង '" + CONFIG_TAB_NAME + "' ឡើយ។ សូមដាក់លីងជាមុនសិន!");
+        return;
+      }
+      
+      scriptProperties.setProperty('IS_RESUMING', 'true');
+      scriptProperties.setProperty('PENDING_LINKS', JSON.stringify(pendingLinks));
+    } catch (e) { 
+      Logger.log("⚠️ កំហុសក្នុងពេលអានលីងកំណត់ទុក៖ " + e.toString());
+      return; 
+    }
+  }
+
+  while (pendingLinks.length > 0) {
+    if (Date.now() - startTime > MAX_TIME) {
+      scriptProperties.setProperty('PENDING_LINKS', JSON.stringify(pendingLinks));
+      scriptProperties.setProperty('VISITED_IDS', JSON.stringify(visitedIds));
+      ScriptApp.newTrigger('resumeAutomatedSync').timeBased().after(60 * 1000).create();
+      return;
+    }
+
+    let sheetId = pendingLinks.shift();
+    visitedIds[sheetId] = true;
+    let chunkText = "";
+    try {
+      const subSs = SpreadsheetApp.openById(sheetId);
+      chunkText += "\n=== ឯកសារ: " + subSs.getName() + " ===\n";
+      const subSheets = subSs.getSheets();
+      for (let t = 0; t < subSheets.length; t++) {
+        if (subSheets[t].isSheetHidden()) continue;
+        let hasDataInSheet = false;
+        let sheetContent = "--- ផ្ទាំង: " + subSheets[t].getName() + " ---\n";
+        const subData = subSheets[t].getDataRange().getDisplayValues();
+        for (let k = 0; k < subData.length; k++) {
+          let cleanRow = subData[k].map(cell => cell.toString().trim()).filter(cell => cell !== "");
+          if (cleanRow.length > 0) {
+            sheetContent += cleanRow.join(" | ") + "\n";
+            hasDataInSheet = true;
+          }
+        }
+        if (hasDataInSheet) chunkText += sheetContent;
+      }
+      let maxLength = 45000; 
+      for (let c = 0; c < chunkText.length; c += maxLength) {
+        cacheSheet.appendRow([chunkText.substring(c, c + maxLength)]);
+      }
+    } catch (e) {
+      Logger.log("⚠️ មិនអាចអានឯកសារ ID " + sheetId + " ឡើយ (អាចមកពីគ្មានសិទ្ធិអាន): " + e.toString());
+    }
+    scriptProperties.setProperty('PENDING_LINKS', JSON.stringify(pendingLinks));
+    scriptProperties.setProperty('VISITED_IDS', JSON.stringify(visitedIds));
+  }
+  scriptProperties.deleteProperty('PENDING_LINKS');
+  scriptProperties.deleteProperty('VISITED_IDS');
+  scriptProperties.deleteProperty('IS_RESUMING');
+}
+
+// ================= ផ្នែកទី ២៖ មុខងារឧបករណ៍រុករក (Tool) សម្រាប់ AI Agent =================
+function performLocalSearch(keyword) {
+  try {
+    const sheet = SpreadsheetApp.openById(MASTER_SHEET_ID).getSheetByName('AI_Cache');
+    if (!sheet) return "មិនមានទិន្នន័យ AI_Cache ទេ។";
+    
+    const data = sheet.getDataRange().getValues();
+    let results = [];
+    let kw = keyword.toLowerCase().trim();
+    let keywords = kw.split(/\s+/); 
+
+    for (let i = 0; i < data.length; i++) {
+      let rowText = data[i][0] ? data[i][0].toString().toLowerCase() : "";
+      let match = true;
+      for (let k = 0; k < keywords.length; k++) {
+        if (rowText.indexOf(keywords[k]) === -1) { match = false; break; }
+      }
+      if (match) results.push(data[i][0].toString());
+    }
+
+    if (results.length === 0) return "រកមិនឃើញទិន្នន័យដែលទាក់ទងនឹងពាក្យ '" + keyword + "' នៅក្នុងសាលាអូរតាប៉្រុកទេ។";
+
+    let finalResult = results.join("\n");
+    if (finalResult.length > 8000) {
+       finalResult = finalResult.substring(0, 8000) + "\n...[ទិន្នន័យមានច្រើនទៀត ត្រូវបានកាត់បន្ថយ]";
+    }
+    return finalResult;
+  } catch(e) {
+    return "មានបញ្ហាក្នុងការស្វែងរក: " + e.toString();
+  }
+}
+
+// ================= ផ្នែកទី ៣៖ ខួរក្បាលបញ្ជា AI Agent (Function Calling) =================
+function askGemini(userText) {
+  try {
+    const systemPrompt = "អ្នកគឺជាជំនួយការ AI ដ៏ឆ្លាតវៃរបស់សាលាបឋមសិក្សាអូរតាប៉្រុក។ អ្នកមានឧបករណ៍ (Tool) ឈ្មោះ search_database សម្រាប់ចូលទៅឆែកមើលបញ្ជីឈ្មោះសិស្ស និងពិន្ទុ។ រាល់ពេលមាតាបិតាសួរអំពីសិស្ស គ្រូ ឬថ្នាក់រៀន អ្នកត្រូវតែប្រើ Tool នេះដើម្បីស្វែងរកទិន្នន័យពិតប្រាកដមកឆ្លើយ។ សូមឆ្លើយដោយគួរសម និងហាមប្រើសញ្ញាផ្កាយនៅក្នុងការរៀបរៀងចម្លើយជាដាច់ខាត។";
+
+    const tools = [{
+      "functionDeclarations": [{
+        "name": "search_database",
+        "description": "ស្វែងរកទិន្នន័យសិស្ស គ្រូ ឬពិន្ទុនៅក្នុងសាលាអូរតាប៉្រុក។ ត្រូវតែប្រើ Tool នេះជានិច្ចនៅពេលសំណួរពាក់ព័ន្ធនឹងឈ្មោះមនុស្ស ឬថ្នាក់។",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "keyword": {
+              "type": "STRING",
+              "description": "ពាក្យគន្លឹះស្វែងរក ឧទាហរណ៍៖ 'សុខ សាន្ត', 'ថ្នាក់ទី ៥', 'គ្រូបង្រៀន'"
+            }
+          },
+          "required": ["keyword"]
+        }
+      }]
+    }];
+
+    let payload = {
+      "systemInstruction": { "parts": [{ "text": systemPrompt }] },
+      "contents": [{ "role": "user", "parts": [{ "text": userText }] }],
+      "tools": tools
+    };
+
+    const url = "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent?key=" + GEMINI_API_KEY;
+    const options = { "method": "post", "contentType": "application/json", "payload": JSON.stringify(payload), "muteHttpExceptions": true };
+
+    let res1 = UrlFetchApp.fetch(url, options);
+    let json1 = JSON.parse(res1.getContentText());
+
+    if (json1.error) return "⚠️ កំហុស AI: " + json1.error.message;
+    if (!json1.candidates || json1.candidates.length === 0) {
+      return "⚠️ មិនទទួលបានចម្លើយឆ្លើយតបពី AI ឡើយ (អាចមកពីបញ្ហាសុវត្ថិភាព ឬបញ្ហាផ្សេងទៀត)។";
+    }
+
+    let content1 = json1.candidates[0].content;
+    if (!content1 || !content1.parts || content1.parts.length === 0) {
+      return "⚠️ កំហុស៖ AI មិនបានបញ្ជូនខ្លឹមសារចម្លើយត្រលប់មកវិញឡើយ។";
+    }
+
+    let responsePart = content1.parts[0];
+
+    if (responsePart.functionCall) {
+      let functionName = responsePart.functionCall.name;
+      let keyword = responsePart.functionCall.args.keyword;
+      
+      let searchResult = performLocalSearch(keyword);
+
+      payload.contents.push(content1); 
+      payload.contents.push({
+        "role": "function",
+        "parts": [{
+          "functionResponse": {
+            "name": functionName,
+            "response": { "result": searchResult }
+          }
+        }]
+      });
+
+      let res2 = UrlFetchApp.fetch(url, { "method": "post", "contentType": "application/json", "payload": JSON.stringify(payload), "muteHttpExceptions": true });
+      let json2 = JSON.parse(res2.getContentText());
+      
+      if (json2.error) return "⚠️ កំហុសបញ្ជូនទិន្នន័យ: " + json2.error.message;
+      if (!json2.candidates || json2.candidates.length === 0 || !json2.candidates[0].content || !json2.candidates[0].content.parts || json2.candidates[0].content.parts.length === 0) {
+        return "⚠️ កំហុស៖ មិនទទួលបានការបកស្រាយចុងក្រោយពី AI ឡើយ។";
+      }
+      return json2.candidates[0].content.parts[0].text || "គ្មានការឆ្លើយតប។";
+      
+    } else {
+      return responsePart.text || "គ្មានការឆ្លើយតប។";
+    }
+    
+  } catch (e) {
+    return "មានបញ្ហាបច្ចេកទេស៖ " + e.toString();
+  }
+}
